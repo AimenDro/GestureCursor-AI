@@ -1,15 +1,15 @@
-"""camera preview and hand detection.
+"""GestureCursor AI - Phase 3: cursor movement and pinch clicks.
 
-This first file only opens the webcam and draws the hand landmarks.
-It does NOT move the mouse yet. Press Q or Esc to close the window.
-"""
-
-"""GestureCursor AI - Phase 2: smooth cursor movement.
-
-The app starts in dry-run mode, so the real mouse does not move.
+The app starts in dry-run mode, so the real mouse does not move or click.
 Press D to enable or pause cursor control. Press Q or Esc to close.
+
+Gestures:
+- Index finger: move cursor
+- Thumb + index finger pinch: left click
+- Thumb + middle finger pinch: right click
 """
 
+import math
 import time
 import urllib.request
 from pathlib import Path
@@ -43,6 +43,13 @@ ACTIVE_BOTTOM = 0.85
 
 SMOOTHING = 0.35
 DEAD_ZONE_PIXELS = 3
+
+# Pinch distance ko hand size se divide karte hain, taake camera se
+# haath door ya qareeb ho to bhi threshold taqreeban same rahe.
+PINCH_PRESS_RATIO = 0.35
+PINCH_RELEASE_RATIO = 0.50
+PINCH_FREEZE_RATIO = 0.55
+CLICK_COOLDOWN_SECONDS = 0.7
 
 pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0
@@ -113,6 +120,21 @@ def smooth_position(previous, target):
     return smoothed_x, smoothed_y
 
 
+def landmark_distance(first, second) -> float:
+    return math.hypot(first.x - second.x, first.y - second.y)
+
+
+def pinch_ratios(landmarks):
+    """Return thumb-index and thumb-middle distances relative to hand size."""
+    hand_size = landmark_distance(landmarks[0], landmarks[9])
+    if hand_size <= 0:
+        return 1.0, 1.0
+
+    left_ratio = landmark_distance(landmarks[4], landmarks[8]) / hand_size
+    right_ratio = landmark_distance(landmarks[4], landmarks[12]) / hand_size
+    return left_ratio, right_ratio
+
+
 def main() -> None:
     if not download_model():
         return
@@ -140,6 +162,11 @@ def main() -> None:
     cursor_enabled = False
     smoothed_position = None
     last_sent_position = None
+    left_pinch_active = False
+    right_pinch_active = False
+    last_click_time = 0.0
+    last_action = "No click yet"
+    last_action_time = 0.0
     previous_time = time.time()
     last_timestamp_ms = 0
 
@@ -174,6 +201,8 @@ def main() -> None:
 
                 draw_active_region(frame)
                 target_position = None
+                left_ratio = 1.0
+                right_ratio = 1.0
 
                 for landmarks in result.hand_landmarks:
                     draw_hand(frame, landmarks)
@@ -184,18 +213,29 @@ def main() -> None:
                         screen_width,
                         screen_height,
                     )
+                    left_ratio, right_ratio = pinch_ratios(landmarks)
+
+                pinch_approaching = (
+                    min(left_ratio, right_ratio) < PINCH_FREEZE_RATIO
+                )
 
                 if target_position is not None:
-                    smoothed_position = smooth_position(
-                        smoothed_position,
-                        target_position,
-                    )
+                    if smoothed_position is None:
+                        smoothed_position = target_position
+                    elif not pinch_approaching:
+                        # Pinch ke waqt cursor freeze rakho, taake click
+                        # karte hue cursor apni jagah se na hil jaye.
+                        smoothed_position = smooth_position(
+                            smoothed_position,
+                            target_position,
+                        )
+
                     cursor_position = (
                         int(smoothed_position[0]),
                         int(smoothed_position[1]),
                     )
 
-                    if cursor_enabled:
+                    if cursor_enabled and not pinch_approaching:
                         if (
                             last_sent_position is None
                             or abs(cursor_position[0] - last_sent_position[0])
@@ -211,6 +251,47 @@ def main() -> None:
                             last_sent_position = cursor_position
                 else:
                     cursor_position = None
+                    # Hand dobara nazar aane par purani pinch se click na ho.
+                    left_pinch_active = True
+                    right_pinch_active = True
+
+                now = time.time()
+                left_pressed = (
+                    left_ratio < PINCH_PRESS_RATIO
+                    and left_ratio + 0.08 < right_ratio
+                )
+                right_pressed = (
+                    right_ratio < PINCH_PRESS_RATIO
+                    and right_ratio + 0.08 < left_ratio
+                )
+
+                if left_pressed and not left_pinch_active:
+                    if now - last_click_time >= CLICK_COOLDOWN_SECONDS:
+                        if cursor_enabled:
+                            pyautogui.click(button="left")
+                            last_action = "LEFT CLICK"
+                        else:
+                            last_action = "LEFT CLICK (dry run)"
+                        last_click_time = now
+                        last_action_time = now
+                        print(last_action)
+                    left_pinch_active = True
+                elif left_ratio > PINCH_RELEASE_RATIO:
+                    left_pinch_active = False
+
+                if right_pressed and not right_pinch_active:
+                    if now - last_click_time >= CLICK_COOLDOWN_SECONDS:
+                        if cursor_enabled:
+                            pyautogui.click(button="right")
+                            last_action = "RIGHT CLICK"
+                        else:
+                            last_action = "RIGHT CLICK (dry run)"
+                        last_click_time = now
+                        last_action_time = now
+                        print(last_action)
+                    right_pinch_active = True
+                elif right_ratio > PINCH_RELEASE_RATIO:
+                    right_pinch_active = False
 
                 current_time = time.time()
                 fps = 1 / max(current_time - previous_time, 0.001)
@@ -249,7 +330,28 @@ def main() -> None:
                         2,
                     )
 
-                cv2.imshow("GestureCursor AI - Phase 2", frame)
+                cv2.putText(
+                    frame,
+                    f"Pinch L: {left_ratio:.2f}  R: {right_ratio:.2f}",
+                    (10, 122),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (255, 255, 255),
+                    2,
+                )
+
+                if now - last_action_time < 1.5:
+                    cv2.putText(
+                        frame,
+                        last_action,
+                        (10, 152),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.7,
+                        (0, 255, 255),
+                        2,
+                    )
+
+                cv2.imshow("GestureCursor AI - Phase 3", frame)
                 key = cv2.waitKey(1) & 0xFF
 
                 if key in (ord("q"), 27):
@@ -259,6 +361,8 @@ def main() -> None:
                     cursor_enabled = not cursor_enabled
                     smoothed_position = None
                     last_sent_position = None
+                    left_pinch_active = True
+                    right_pinch_active = True
                     print(
                         "Cursor control ON"
                         if cursor_enabled
